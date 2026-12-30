@@ -90,3 +90,49 @@ jobs:
           plugin_habits_facts: yes
           plugin_habits_charts: yes
           plugin_habits_charts_type: graph
+
+  cards:
+    needs: metrics
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout profile repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Cache profile fonts
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/siiverash-profile-fonts
+          key: profile-fonts-quicksand-chillroundf-v1
+
+      - name: Install font subsetting tools
+        run: python -m pip install --disable-pip-version-check fonttools brotli
+
+      - name: Build profile cards
+        env:
+          PROFILE_FONT_CACHE: /home/runner/.cache/siiverash-profile-fonts
+        run: python scripts/build_profile_cards.py --fetch-anilist
+
+      - name: Commit profile cards when changed
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add card.languages.svg card.habits.svg card.anilist.svg
+
+          if git diff --cached --quiet; then
+            echo "No profile card changes"
+            exit 0
+          fi
+
+          git commit -m "chore: update profile cards [skip ci]"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

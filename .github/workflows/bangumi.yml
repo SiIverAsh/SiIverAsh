@@ -26,13 +26,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: python -m pip install --disable-pip-version-check requests
+      - name: Cache profile fonts
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/siiverash-profile-fonts
+          key: profile-fonts-quicksand-chillroundf-v1
+
+      - name: Install font subsetting tools
+        run: python -m pip install --disable-pip-version-check fonttools brotli
 
       - name: Generate Bangumi card
         env:
           BANGUMI_USER: "925751"
           BANGUMI_ACCESS_TOKEN: ${{ secrets.BANGUMI_ACCESS_TOKEN }}
+          PROFILE_FONT_CACHE: /home/runner/.cache/siiverash-profile-fonts
         run: python scripts/bangumi_card.py
 
       - name: Commit card when changed

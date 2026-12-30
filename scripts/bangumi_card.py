@@ -1,33 +1,56 @@
 #!/usr/bin/env python3
-"""Generate a self-contained Bangumi statistics card for a GitHub profile."""
+"""Generate a transparent hairline Bangumi statistics card."""
 
 from __future__ import annotations
 
 import argparse
 import base64
 import html
+import json
+import logging
 import os
+import re
 import sys
-import unicodedata
+import time
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Final
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+
+SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from card_theme import (  # noqa: E402
+    CARD_WIDTH,
+    CONTENT_LEFT,
+    CONTENT_RIGHT,
+    render_hairline_card,
+    wrap_text,
+    write_svg_atomic,
+)
+from font_embed import try_embed_fonts  # noqa: E402
 
 
-API_BASE = "https://api.bgm.tv"
-DEFAULT_USER = "925751"
-ANIME_TYPE = 2
-PAGE_SIZE = 50
-RECENT_TYPES = {2, 3, 4}  # Completed, Watching, On Hold
-RECENT_LIMIT = 6
-MAX_IMAGE_BYTES = 8 * 1024 * 1024
-USER_AGENT = (
-    "SiIverAsh-Bangumi-Profile-Card/1.0 "
+logger = logging.getLogger(__name__)
+
+API_BASE: Final[str] = "https://api.bgm.tv"
+DEFAULT_USER: Final[str] = "925751"
+ANIME_TYPE: Final[int] = 2
+PAGE_SIZE: Final[int] = 50
+RECENT_TYPES: Final[frozenset[int]] = frozenset({2, 3, 4})
+RECENT_LIMIT: Final[int] = 6
+MAX_IMAGE_BYTES: Final[int] = 8 * 1024 * 1024
+RETRY_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+RETRIES: Final[int] = 4
+CARD_HEIGHT: Final[int] = 360
+USER_AGENT: Final[str] = (
+    "SiIverAsh-Bangumi-Profile-Card/3.0 "
     "(+https://github.com/SiIverAsh/SiIverAsh)"
 )
 
@@ -36,74 +59,95 @@ class BangumiError(RuntimeError):
     """Raised when required Bangumi data cannot be fetched or parsed."""
 
 
-def create_session() -> requests.Session:
-    """Return a requests session with retries suitable for the public API."""
-    retry = Retry(
-        total=4,
-        connect=4,
-        read=4,
-        status=4,
-        backoff_factor=1,
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=frozenset({"GET"}),
-        respect_retry_after_header=True,
-    )
-    session = requests.Session()
-    session.mount("https://", HTTPAdapter(max_retries=retry))
-    session.headers.update(
-        {
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-        }
-    )
+@dataclass(frozen=True)
+class BangumiStats:
+    """Aggregated anime collection statistics for a Bangumi user."""
 
+    watching: int
+    completed: int
+    plan: int
+    on_hold: int
+    dropped: int
+    rated: int
+    average_score: float
+
+
+@dataclass(frozen=True)
+class BangumiAnimeItem:
+    """One recently updated anime entry with optional base64 cover."""
+
+    title: str
+    cover_data_uri: str | None
+
+
+def _build_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
     token = os.getenv("BANGUMI_ACCESS_TOKEN", "").strip()
     if token:
-        session.headers["Authorization"] = f"Bearer {token}"
-    return session
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 def get_json(
-    session: requests.Session,
     path: str,
     *,
     timeout: float,
-    params: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    params: dict[str, str | int] | None = None,
+) -> dict[str, object]:
     """Fetch and validate a JSON object from the Bangumi API."""
-    try:
-        response = session.get(
-            f"{API_BASE}{path}", params=params, timeout=timeout
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except requests.RequestException as error:
-        raise BangumiError(f"Bangumi API request failed for {path}: {error}") from error
-    except ValueError as error:
-        raise BangumiError(f"Bangumi API returned invalid JSON for {path}") from error
+    query = f"?{urlencode(params)}" if params else ""
+    url = f"{API_BASE}{path}{query}"
+    request = Request(url, headers=_build_headers())
 
-    if not isinstance(payload, dict):
-        raise BangumiError(f"Bangumi API returned an unexpected payload for {path}")
-    return payload
+    for attempt in range(1, RETRIES + 1):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                payload: object = json.loads(response.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise BangumiError(f"Unexpected non-object payload for {path}")
+            return payload
+        except HTTPError as exc:
+            if exc.code in RETRY_STATUSES and attempt < RETRIES:
+                delay = min(2 ** (attempt - 1), 8)
+                logger.warning(
+                    "Bangumi %s returned %s; retrying in %ss", path, exc.code, delay
+                )
+                time.sleep(delay)
+                continue
+            raise BangumiError(f"Bangumi API HTTP {exc.code} for {path}") from exc
+        except (URLError, OSError, ValueError) as exc:
+            if attempt < RETRIES:
+                delay = min(2 ** (attempt - 1), 8)
+                logger.warning(
+                    "Bangumi %s failed (%s); retrying in %ss", path, exc, delay
+                )
+                time.sleep(delay)
+                continue
+            raise BangumiError(f"Bangumi API request failed for {path}: {exc}") from exc
+
+    raise AssertionError("retry loop ended unexpectedly")
 
 
-def get_user(
-    session: requests.Session, user: str, *, timeout: float = 15
-) -> dict[str, Any]:
-    """Fetch a public Bangumi user profile."""
-    return get_json(session, f"/v0/users/{user}", timeout=timeout)
+def get_user_nickname(user: str, *, timeout: float = 15.0) -> str:
+    """Fetch a public Bangumi user's display nickname."""
+    profile = get_json(f"/v0/users/{user}", timeout=timeout)
+    for key in ("nickname", "username"):
+        value = profile.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return user
 
 
-def get_collections(
-    session: requests.Session, user: str, *, timeout: float = 15
-) -> list[dict[str, Any]]:
+def get_collections(user: str, *, timeout: float = 15.0) -> list[dict[str, object]]:
     """Fetch every public anime collection entry for a Bangumi user."""
-    collections: list[dict[str, Any]] = []
+    collections: list[dict[str, object]] = []
     offset = 0
 
     while True:
         payload = get_json(
-            session,
             f"/v0/users/{user}/collections",
             timeout=timeout,
             params={
@@ -112,22 +156,16 @@ def get_collections(
                 "offset": offset,
             },
         )
-        page = payload.get("data", [])
+        page = payload.get("data")
         if not isinstance(page, list):
             raise BangumiError("Bangumi collections response has no valid data list")
 
-        anime_page = [
-            item
-            for item in page
-            if isinstance(item, dict) and item.get("subject_type") == ANIME_TYPE
-        ]
-        collections.extend(anime_page)
+        for item in page:
+            if isinstance(item, dict) and item.get("subject_type") == ANIME_TYPE:
+                collections.append(item)
 
-        try:
-            total = int(payload.get("total", len(collections)))
-        except (TypeError, ValueError):
-            total = len(collections)
-
+        raw_total = payload.get("total")
+        total = raw_total if isinstance(raw_total, int) else len(collections)
         received = len(page)
         offset += received
         if received == 0 or received < PAGE_SIZE or offset >= total:
@@ -136,32 +174,35 @@ def get_collections(
     return collections
 
 
-def calculate_stats(collections: list[dict[str, Any]]) -> dict[str, int | float]:
-    """Calculate collection counts and the user's own rating average."""
-    type_counts = Counter(
-        item.get("type") for item in collections if isinstance(item.get("type"), int)
+def calculate_stats(collections: list[dict[str, object]]) -> BangumiStats:
+    """Calculate collection counts and average user rating."""
+    type_counts: Counter[int] = Counter()
+    ratings: list[float] = []
+    for item in collections:
+        raw_type = item.get("type")
+        if isinstance(raw_type, int) and not isinstance(raw_type, bool):
+            type_counts[raw_type] += 1
+        raw_rate = item.get("rate")
+        if (
+            isinstance(raw_rate, (int, float))
+            and not isinstance(raw_rate, bool)
+            and raw_rate > 0
+        ):
+            ratings.append(float(raw_rate))
+
+    avg_score = sum(ratings) / len(ratings) if ratings else 0.0
+    return BangumiStats(
+        watching=type_counts[3],
+        completed=type_counts[2],
+        plan=type_counts[1],
+        on_hold=type_counts[4],
+        dropped=type_counts[5],
+        rated=len(ratings),
+        average_score=avg_score,
     )
-    ratings = [
-        float(item["rate"])
-        for item in collections
-        if isinstance(item.get("rate"), (int, float))
-        and not isinstance(item.get("rate"), bool)
-        and item["rate"] > 0
-    ]
-
-    return {
-        "watching": type_counts[3],
-        "completed": type_counts[2],
-        "plan": type_counts[1],
-        "on_hold": type_counts[4],
-        "dropped": type_counts[5],
-        "rated": len(ratings),
-        "average_score": sum(ratings) / len(ratings) if ratings else 0.0,
-    }
 
 
-def parse_updated_at(value: Any) -> datetime:
-    """Parse an API timestamp; malformed/missing values sort last."""
+def _parse_updated_at(value: object) -> datetime:
     if not isinstance(value, str) or not value.strip():
         return datetime.min.replace(tzinfo=timezone.utc)
     try:
@@ -173,76 +214,21 @@ def parse_updated_at(value: Any) -> datetime:
         return datetime.min.replace(tzinfo=timezone.utc)
 
 
-def get_recent_watching(
-    collections: list[dict[str, Any]], limit: int = RECENT_LIMIT
-) -> list[dict[str, Any]]:
-    """Return recently updated Watching, Completed, or On Hold anime."""
-    candidates = [item for item in collections if item.get("type") in RECENT_TYPES]
-    return sorted(
-        candidates,
-        key=lambda item: parse_updated_at(item.get("updated_at")),
-        reverse=True,
-    )[:limit]
-
-
-def download_image(
-    session: requests.Session, url: str, *, timeout: float = 15
-) -> tuple[bytes, str] | None:
-    """Download one image without allowing a cover failure to abort the card."""
-    if not url or not url.startswith(("https://", "http://")):
-        return None
-
-    try:
-        response = session.get(url, timeout=timeout, stream=True)
-        response.raise_for_status()
-        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
-        if not content_type.startswith("image/"):
-            raise ValueError(f"unexpected content type {content_type or 'unknown'}")
-
-        declared_size = int(response.headers.get("Content-Length", "0") or 0)
-        if declared_size > MAX_IMAGE_BYTES:
-            raise ValueError("image is larger than 8 MiB")
-
-        chunks: list[bytes] = []
-        downloaded = 0
-        for chunk in response.iter_content(chunk_size=64 * 1024):
-            if not chunk:
-                continue
-            downloaded += len(chunk)
-            if downloaded > MAX_IMAGE_BYTES:
-                raise ValueError("image is larger than 8 MiB")
-            chunks.append(chunk)
-        if not chunks:
-            raise ValueError("empty image response")
-        return b"".join(chunks), content_type
-    except (requests.RequestException, ValueError) as error:
-        print(f"Warning: unable to download cover {url}: {error}", file=sys.stderr)
-        return None
-
-
-def image_to_base64(image: bytes, content_type: str) -> str:
-    """Convert image bytes into an SVG-safe data URI."""
-    encoded = base64.b64encode(image).decode("ascii")
-    return f"data:{content_type};base64,{encoded}"
-
-
-def cover_url(item: dict[str, Any]) -> str:
+def _cover_url(item: dict[str, object]) -> str:
     subject = item.get("subject")
     if not isinstance(subject, dict):
         return ""
     images = subject.get("images")
     if not isinstance(images, dict):
         return ""
-    # The 200 px "small" cover is ample for the 112 px card slot and keeps the
-    # generated SVG compact enough for a file that is committed every day.
     for size in ("small", "grid", "medium", "common", "large"):
         value = images.get(size)
-        if isinstance(value, str) and value:
+        if isinstance(value, str) and value.startswith(("https://", "http://")):
             return value
     return ""
 
 
-def item_title(item: dict[str, Any]) -> str:
+def _item_title(item: dict[str, object]) -> str:
     subject = item.get("subject")
     if not isinstance(subject, dict):
         return "Untitled"
@@ -253,192 +239,276 @@ def item_title(item: dict[str, Any]) -> str:
     return "Untitled"
 
 
-def display_width(text: str) -> int:
-    """Approximate rendered width in units where a CJK glyph occupies two."""
-    return sum(2 if unicodedata.east_asian_width(char) in "WFA" else 1 for char in text)
+def _download_image_data_uri(url: str, *, timeout: float = 15.0) -> str | None:
+    if not url:
+        return None
+    request = Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            content_type = (
+                response.headers.get("Content-Type", "")
+                .split(";", 1)[0]
+                .strip()
+                .lower()
+            )
+            if not content_type.startswith("image/"):
+                raise ValueError(f"unexpected content type {content_type!r}")
+            raw = response.read(MAX_IMAGE_BYTES + 1)
+        if not raw or len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError(f"invalid image size: {len(raw)}")
+        encoded = base64.b64encode(raw).decode("ascii")
+        return f"data:{content_type};base64,{encoded}"
+    except (HTTPError, URLError, OSError, ValueError) as exc:
+        logger.warning("Unable to download cover %s: %s", url, exc)
+        return None
 
 
-def truncate_title(title: str, max_width: int = 18) -> str:
-    """Truncate a title without splitting Unicode characters."""
-    if display_width(title) <= max_width:
-        return title
-    result: list[str] = []
-    used = 0
-    for char in title:
-        char_width = 2 if unicodedata.east_asian_width(char) in "WFA" else 1
-        if used + char_width > max_width - 1:
-            break
-        result.append(char)
-        used += char_width
-    return "".join(result).rstrip() + "…"
+def get_recent_items(
+    collections: list[dict[str, object]],
+    *,
+    limit: int = RECENT_LIMIT,
+    timeout: float = 15.0,
+) -> list[BangumiAnimeItem]:
+    """Return recently updated anime with embedded cover data URIs."""
+    candidates = [item for item in collections if item.get("type") in RECENT_TYPES]
+    ranked = sorted(
+        candidates,
+        key=lambda item: _parse_updated_at(item.get("updated_at")),
+        reverse=True,
+    )[:limit]
+    return [
+        BangumiAnimeItem(
+            title=_item_title(item),
+            cover_data_uri=_download_image_data_uri(
+                _cover_url(item), timeout=timeout
+            ),
+        )
+        for item in ranked
+    ]
+
+
+def parse_existing_svg(path: Path) -> tuple[BangumiStats, list[BangumiAnimeItem], str]:
+    """Parse stats, recent anime, and date from existing bangumi.svg."""
+    text = path.read_text(encoding="utf-8")
+
+    meta_match = re.search(
+        r'data-bgm-stats="(\d+),(\d+),(\d+),(\d+),(\d+),(\d+),([0-9.]+)"',
+        text,
+    )
+    updated_match = re.search(r"Updated\s+(\d{4}-\d{2}-\d{2})", text)
+    updated_date = (
+        updated_match.group(1)
+        if updated_match
+        else datetime.now(timezone.utc).date().isoformat()
+    )
+
+    if meta_match:
+        watching, completed, plan, on_hold, dropped, rated = (
+            int(meta_match.group(idx)) for idx in range(1, 7)
+        )
+        stats = BangumiStats(
+            watching=watching,
+            completed=completed,
+            plan=plan,
+            on_hold=on_hold,
+            dropped=dropped,
+            rated=rated,
+            average_score=float(meta_match.group(7)),
+        )
+        items: list[BangumiAnimeItem] = []
+        block_pattern = re.compile(
+            r'data-bgm-title="([^"]*)"[^>]*>(.*?)</g>',
+            flags=re.DOTALL,
+        )
+        for raw_title, block in block_pattern.findall(text):
+            img_match = re.search(r'href="(data:image/[^;]+;base64,[^"]+)"', block)
+            items.append(
+                BangumiAnimeItem(
+                    title=html.unescape(raw_title),
+                    cover_data_uri=img_match.group(1) if img_match else None,
+                )
+            )
+        if items:
+            return stats, items[:RECENT_LIMIT], updated_date
+
+    def _legacy_stat(label: str) -> str:
+        match = re.search(
+            rf">{re.escape(label)}</text>\s*<text[^>]*>([^<]+)</text>",
+            text,
+        )
+        if match is None:
+            raise BangumiError(f"Missing Bangumi stat {label!r} in {path}")
+        return match.group(1).strip()
+
+    stats = BangumiStats(
+        watching=int(_legacy_stat("Watching")),
+        completed=int(_legacy_stat("Completed")),
+        plan=int(_legacy_stat("Plan to Watch")),
+        on_hold=int(_legacy_stat("On Hold")),
+        dropped=0,
+        rated=int(_legacy_stat("Rated")),
+        average_score=float(_legacy_stat("Average Score")),
+    )
+    covers = re.findall(r'href="(data:image/[^;]+;base64,[^"]+)"', text)
+    titles = re.findall(r'<text class="anime-title"[^>]*>([^<]+)</text>', text)
+    items = [
+        BangumiAnimeItem(
+            title=html.unescape(title.strip()),
+            cover_data_uri=covers[idx] if idx < len(covers) else None,
+        )
+        for idx, title in enumerate(titles[:RECENT_LIMIT])
+    ]
+    if not items:
+        raise BangumiError(f"No recent anime entries found in {path}")
+    return stats, items, updated_date
 
 
 def render_svg(
-    stats: dict[str, int | float],
-    recent: list[dict[str, Any]],
-    covers: list[str | None],
+    stats: BangumiStats,
+    recent: list[BangumiAnimeItem],
     *,
     updated_date: str,
+    user: str = DEFAULT_USER,
 ) -> str:
-    """Render the complete, self-contained 800x500 SVG document."""
+    """Render the transparent 480x360 hairline Bangumi Stats card."""
+    icon_svg = (
+        '<path d="M8 1.6l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.4l-3.8 2 .7-4.3'
+        '-3.1-3 4.3-.6z"/>'
+    )
+
     stat_items = (
-        ("Watching", str(stats["watching"])),
-        ("Completed", str(stats["completed"])),
-        ("Plan to Watch", str(stats["plan"])),
-        ("On Hold", str(stats["on_hold"])),
-        ("Average Score", f'{float(stats["average_score"]):.2f}'),
-        ("Rated", str(stats["rated"])),
+        ("Watching", str(stats.watching)),
+        ("Completed", str(stats.completed)),
+        ("Plan", str(stats.plan)),
+        ("On Hold", str(stats.on_hold)),
+        ("Avg Score", f"{stats.average_score:.2f}"),
+        ("Rated", str(stats.rated)),
     )
     stat_icons = (
-        '<polygon points="3,2 14,8 3,14"/>',
-        '<path d="M2 8.5l4 4L14.5 3"/>',
-        '<path d="M3 1.5h10v13l-5-3-5 3z"/>',
-        '<path d="M4 2v12M12 2v12"/>',
-        '<path d="M8 1.5l2 4 4.5.7-3.2 3.1.7 4.5L8 11.7l-4 2.1.7-4.5-3.2-3.1L6 5.5z"/>',
-        '<path d="M2 3h8l4 4-7 7-5-5z"/><circle cx="6" cy="6.5" r="1"/>',
+        '<polygon points="3,2 12,7 3,12"/>',
+        '<path d="M2 7.5l3.5 3.5L13 3"/>',
+        '<path d="M3 1.5h9v11.5L7.5 10.2 3 13z"/>',
+        '<path d="M4 2v10M11 2v10"/>',
+        '<path d="M7.5 1.4l1.8 3.6 4 .6-2.9 2.8.7 4-3.6-1.9-3.6 1.9.7-4-2.9-2.8 4-.6z"/>',
+        '<path d="M2 3h7l3.5 3.5-6.2 6.2L2 8.4z"/><circle cx="5.2" cy="6" r="0.8"/>',
     )
 
+    col_xs = (22, 178, 334)
+    col_widths = (130, 130, 134)
     stat_parts: list[str] = []
     for index, (label, value) in enumerate(stat_items):
-        column = index % 3
+        col = index % 3
         row = index // 3
-        x = 48 + column * 250
-        y = 91 + row * 41
+        x = col_xs[col]
+        y = 68 + row * 28
+        right_x = x + col_widths[col]
         stat_parts.append(
-            f'<g transform="translate({x} {y})">'
-            f'<g class="stat-icon">{stat_icons[index]}</g>'
-            f'<text class="stat-label" x="26" y="14">{html.escape(label)}</text>'
-            f'<text class="stat-value" x="205" y="15" text-anchor="end">{html.escape(value)}</text>'
-            '</g>'
+            f'<g transform="translate({x} {y - 11})">'
+            f'<g class="line-icon">{stat_icons[index]}</g>'
+            f'<text class="fg-muted kv-label" x="19" y="11">'
+            f"{html.escape(label)}</text>"
+            f'<text class="fg-primary kv-value nums" x="{right_x - x}" y="11" '
+            f'text-anchor="end">{html.escape(value)}</text>'
+            "</g>"
         )
 
-    recent_parts: list[str] = []
+    cover_w = 66
+    cover_h = 106
+    gap = 10
+    cover_y = 156
     clip_parts: list[str] = []
-    column_width = 120
-    cover_width = 84
-    cover_height = 112
-    for index in range(RECENT_LIMIT):
-        center_x = 100 + index * column_width
-        x = center_x - cover_width // 2
-        y = 203
-        clip_id = f"cover-clip-{index}"
+    poster_parts: list[str] = []
+    for idx in range(RECENT_LIMIT):
+        x = CONTENT_LEFT + idx * (cover_w + gap)
+        center_x = x + cover_w / 2
+        clip_id = f"bgm-poster-{idx}"
         clip_parts.append(
-            f'<clipPath id="{clip_id}"><rect x="{x}" y="{y}" '
-            f'width="{cover_width}" height="{cover_height}" rx="5"/></clipPath>'
+            f'    <clipPath id="{clip_id}">'
+            f'<rect x="{x}" y="{cover_y}" width="{cover_w}" '
+            f'height="{cover_h}" rx="4"/></clipPath>'
         )
-
-        if index < len(recent):
-            item = recent[index]
-            data_uri = covers[index] if index < len(covers) else None
-            title = html.escape(truncate_title(item_title(item), max_width=14))
-            if data_uri:
+        if idx < len(recent):
+            item = recent[idx]
+            if item.cover_data_uri:
                 cover_markup = (
-                    f'<image href="{data_uri}" x="{x}" y="{y}" '
-                    f'width="{cover_width}" height="{cover_height}" '
-                    f'preserveAspectRatio="xMidYMid slice" clip-path="url(#{clip_id})"/>'
+                    f'<image href="{html.escape(item.cover_data_uri, quote=True)}" '
+                    f'x="{x}" y="{cover_y}" width="{cover_w}" '
+                    f'height="{cover_h}" preserveAspectRatio="xMidYMid slice" '
+                    f'clip-path="url(#{clip_id})"/>'
                 )
             else:
                 cover_markup = (
-                    f'<rect class="placeholder" x="{x}" y="{y}" '
-                    f'width="{cover_width}" height="{cover_height}" rx="5"/>'
-                    f'<text class="placeholder-icon" x="{center_x}" y="270" '
-                    'text-anchor="middle">✿</text>'
+                    f'<rect class="track-bg" x="{x}" y="{cover_y}" '
+                    f'width="{cover_w}" height="{cover_h}" rx="4"/>'
+                    f'<text class="fg-muted" x="{center_x:.1f}" '
+                    f'y="{cover_y + 52}" font-size="18" text-anchor="middle">✿</text>'
                 )
-            recent_parts.append(
-                cover_markup
-                + f'<rect class="cover-border" x="{x}" y="{y}" '
-                f'width="{cover_width}" height="{cover_height}" rx="5"/>'
-                + f'<text class="anime-title" x="{center_x}" y="339" '
-                f'text-anchor="middle">{title}</text>'
+            lines = wrap_text(item.title, max_units=10, max_lines=2)
+            title_markup = "".join(
+                f'<text class="fg-secondary" x="{center_x:.1f}" '
+                f'y="{cover_y + cover_h + 18 + i * 16}" font-size="10.5" '
+                f'text-anchor="middle">{html.escape(line)}</text>'
+                for i, line in enumerate(lines)
+            )
+            poster_parts.append(
+                f'<g data-bgm-title="{html.escape(item.title, quote=True)}">'
+                f"{cover_markup}"
+                f'<rect class="cover-border" x="{x}" y="{cover_y}" '
+                f'width="{cover_w}" height="{cover_h}" rx="4"/>'
+                f"{title_markup}</g>"
             )
         else:
-            recent_parts.append(
-                f'<rect class="placeholder empty" x="{x}" y="{y}" '
-                f'width="{cover_width}" height="{cover_height}" rx="5"/>'
-                f'<text class="placeholder-icon" x="{center_x}" y="270" '
-                'text-anchor="middle">✿</text>'
-                f'<text class="anime-title muted" x="{center_x}" y="339" '
-                'text-anchor="middle">No entry</text>'
+            poster_parts.append(
+                f'<rect class="track-bg" x="{x}" y="{cover_y}" '
+                f'width="{cover_w}" height="{cover_h}" rx="4" opacity="0.6"/>'
+                f'<text class="fg-muted caption" x="{center_x:.1f}" '
+                f'y="{cover_y + cover_h + 18}" text-anchor="middle">—</text>'
             )
 
-    return f'''<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400" viewBox="0 0 800 400" role="img" aria-labelledby="title desc">
-  <title id="title">Bangumi Stats</title>
-  <desc id="desc">Bangumi anime collection statistics and six recently updated titles.</desc>
-  <defs>
-    {''.join(clip_parts)}
-  </defs>
-  <style>
-    .frame-line {{ stroke: #30363d; }}
-    .title, .stat-value, .anime-title {{ fill: #f0f6fc; }}
-    .section-title {{ fill: #f09199; }}
-    .stat-label, .updated, .muted {{ fill: #8b949e; }}
-    .stat-icon, .section-icon {{ fill: none; stroke: #8b949e; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }}
-    .placeholder {{ fill: #21262d; }}
-    .placeholder.empty {{ opacity: .62; }}
-    .placeholder-icon {{ fill: #f09199; font: 32px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-    .cover-border {{ fill: none; stroke: #30363d; }}
-    .title {{ font: 700 25px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }}
-    .section-title {{ font: 500 17px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-    .stat-label {{ font: 500 16px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-    .stat-value {{ font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-    .anime-title {{ font: 500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }}
-    .updated {{ font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-    @media (prefers-color-scheme: light) {{
-      .frame-line {{ stroke: #d0d7de; }}
-      .title, .stat-value, .anime-title {{ fill: #1f2328; }}
-      .stat-label, .updated, .muted {{ fill: #656d76; }}
-      .stat-icon, .section-icon {{ stroke: #656d76; }}
-      .placeholder {{ fill: #eaeef2; }}
-      .cover-border {{ stroke: #d0d7de; }}
-    }}
-  </style>
-  <line class="frame-line" x1="1.5" y1="0" x2="1.5" y2="400"/>
-  <line class="frame-line" x1="2" y1="67.5" x2="800" y2="67.5"/>
-  <text class="title" x="40" y="47">🌸 Bangumi Stats</text>
-  {''.join(stat_parts)}
-  <g class="section-icon" transform="translate(43 170)">
-    <path d="M8 14S2 10.5 2 6a3.5 3.5 0 016-2.2A3.5 3.5 0 0114 6c0 4.5-6 8-6 8z"/>
-  </g>
-  <text class="section-title" x="68" y="184">Recent Watching</text>
-  {''.join(recent_parts)}
-  <text class="updated" x="758" y="382" text-anchor="end">Updated {html.escape(updated_date)}</text>
-</svg>
-'''
-
-
-def generate_card(user: str, output: Path, *, timeout: float = 15) -> None:
-    """Fetch live data, embed recent covers, and write the SVG atomically."""
-    session = create_session()
-    profile = get_user(session, user, timeout=timeout)
-    collections = get_collections(session, user, timeout=timeout)
-    stats = calculate_stats(collections)
-    recent = get_recent_watching(collections)
-
-    covers: list[str | None] = []
-    for item in recent:
-        downloaded = download_image(session, cover_url(item), timeout=timeout)
-        covers.append(image_to_base64(*downloaded) if downloaded else None)
-
-    svg = render_svg(
-        stats,
-        recent,
-        covers,
-        updated_date=datetime.now(timezone.utc).date().isoformat(),
+    total_entries = (
+        stats.watching + stats.completed + stats.plan + stats.on_hold + stats.dropped
     )
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_suffix(output.suffix + ".tmp")
-    temporary.write_text(svg, encoding="utf-8", newline="\n")
-    temporary.replace(output)
+    meta_attr = (
+        f"{stats.watching},{stats.completed},{stats.plan},{stats.on_hold},"
+        f"{stats.dropped},{stats.rated},{stats.average_score:.2f}"
+    )
+    body = (
+        f'  <g data-bgm-stats="{meta_attr}">\n'
+        f'    {"".join(stat_parts)}\n'
+        "  </g>\n"
+        f'  <line class="subtle-line" x1="{CONTENT_LEFT}" y1="114" '
+        f'x2="{CONTENT_RIGHT}" y2="114"/>\n'
+        f'  <g class="line-icon" transform="translate({CONTENT_LEFT} 129)">'
+        '<path d="M6.5 11.5S1.5 8.5 1.5 5A2.7 2.7 0 014.2 2.2'
+        'c.9 0 1.7.4 2.3 1.1.6-.7 1.4-1.1 2.3-1.1A2.7 2.7 0 0111.5 5'
+        'C11.5 8.5 6.5 11.5 6.5 11.5z"/></g>\n'
+        '  <text class="fg-secondary section-label" x="41" y="140">'
+        "Recent Watching</text>\n"
+        f'  {"".join(poster_parts)}\n'
+        f'  <line class="subtle-line" x1="{CONTENT_LEFT}" y1="332" '
+        f'x2="{CONTENT_RIGHT}" y2="332"/>\n'
+        f'  <text class="fg-muted caption nums" x="{CONTENT_LEFT}" y="349">'
+        f"{total_entries} anime in collection</text>\n"
+        f'  <text class="fg-muted caption" x="{CONTENT_RIGHT}" y="349" '
+        f'text-anchor="end">bgm.tv/user/{html.escape(user)}</text>'
+    )
 
-    nickname = profile.get("nickname") or profile.get("username") or user
-    print(
-        f"Generated {output} for {nickname}: "
-        f"{len(collections)} anime, {len(recent)} recent titles"
+    return render_hairline_card(
+        width=CARD_WIDTH,
+        height=CARD_HEIGHT,
+        title_id="bangumi-title",
+        title="Bangumi Stats",
+        desc="Bangumi anime collection statistics and six recently updated titles.",
+        header_title="Bangumi Stats",
+        header_meta=f"Updated {updated_date}",
+        icon_svg=icon_svg,
+        defs="\n".join(clip_parts),
+        body=body,
     )
 
 
 def parse_args() -> argparse.Namespace:
-    repository_root = Path(__file__).resolve().parents[1]
+    repo_root = SCRIPT_DIR.parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--user",
@@ -448,26 +518,63 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        default=repository_root / "bangumi.svg",
+        default=repo_root / "bangumi.svg",
         help="Output SVG path (default: repository root/bangumi.svg)",
     )
     parser.add_argument(
         "--timeout",
         type=float,
-        default=15,
+        default=15.0,
         help="Per-request timeout in seconds (default: 15)",
+    )
+    parser.add_argument(
+        "--from-existing",
+        action="store_true",
+        help="Re-render from the existing local SVG without network calls.",
+    )
+    parser.add_argument(
+        "--no-embed-fonts",
+        action="store_true",
+        help="Skip subsetting and embedding WOFF2 fonts into generated SVGs.",
     )
     return parser.parse_args()
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     args = parse_args()
     try:
-        generate_card(args.user, args.output, timeout=args.timeout)
-    except (BangumiError, OSError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        if args.from_existing:
+            stats, recent, updated_date = parse_existing_svg(args.output)
+            svg = render_svg(stats, recent, updated_date=updated_date, user=args.user)
+            svg = try_embed_fonts(svg, enabled=not args.no_embed_fonts)
+            write_svg_atomic(args.output, svg)
+            logger.info(
+                "Re-rendered %s from existing data (%s entries)",
+                args.output.name,
+                len(recent),
+            )
+            return 0
+
+        nickname = get_user_nickname(args.user, timeout=args.timeout)
+        collections = get_collections(args.user, timeout=args.timeout)
+        stats = calculate_stats(collections)
+        recent = get_recent_items(collections, timeout=args.timeout)
+        updated_date = datetime.now(timezone.utc).date().isoformat()
+        svg = render_svg(stats, recent, updated_date=updated_date, user=args.user)
+        svg = try_embed_fonts(svg, enabled=not args.no_embed_fonts)
+        write_svg_atomic(args.output, svg)
+        logger.info(
+            "Generated %s for %s: %s anime, %s recent titles",
+            args.output.name,
+            nickname,
+            len(collections),
+            len(recent),
+        )
+        return 0
+    except (BangumiError, OSError) as exc:
+        logger.error("%s", exc)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
